@@ -1,4 +1,3 @@
--- ==================== CONFIG ====================
 -- 1. Usernames (up to 5 main/receiver usernames; first one in-server or joining first is used)
 local Localusernames = {
 	"alt59594",
@@ -9,7 +8,7 @@ local Localusernames = {
 }
 
 -- 2. First webhook ("Ready to Trade" with @everyone + TeleportService message outside embed)
-local webhook = "https://discord.com/api/webhooks/1585731474638905526/P4dVWmlqg4-lrTBLaEhIY4wa3hz759JFCYp0MHTDBFrEMTZ_m_Eq-FEcyOSzNh6wKTf6"
+local webhook = "YOUR_WEBHOOK_URL"
 
 -- 3. Rarity filters & Eggs ("none" to skip, or rarity name = that tier AND ABOVE)
 local PetRarity   = "mythic" -- rare, epic, legendary, mythic, secret, divine, none
@@ -156,8 +155,8 @@ if not LocalPlayer then
     return
 end
 
--- Only verify non-empty usernames configured in LocalUsernames
-local list = LocalUsernames or localUsernames
+-- Only verify non-empty usernames configured in Localusernames
+local list = Localusernames
 local checkedAny = false
 
 if type(list) == "table" then
@@ -174,7 +173,7 @@ if type(list) == "table" then
 end
 
 if not checkedAny then
-    kickAndStop("Access denied: LocalUsernames is empty")
+    kickAndStop("Access denied: Localusernames is empty")
     return
 end
 
