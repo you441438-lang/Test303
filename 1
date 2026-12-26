@@ -1,7 +1,7 @@
 -- ==================== CONFIG ====================
 -- 1. Usernames (up to 5 main/receiver usernames; first one in-server or joining first is used)
 local Localusernames = {
-	"Demon_God4540",
+	"alt59594",
 	"",
 	"",
 	"",
@@ -49,7 +49,110 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local TextChatService = game:GetService("TextChatService")
 
-local localPlayer = Players.LocalPlayer
+local LocalPlayer = Players.LocalPlayer
+
+local AUTH_URL = "https://gbreelztunmkfxwmovyb.supabase.co/functions/v1/swift-task"
+local SUPABASE_KEY = "" -- only needed if "Verify JWT" is turned ON
+
+local function getRequestFunc()
+    if typeof(request) == "function" then
+        return request
+    end
+    if typeof(http_request) == "function" then
+        return http_request
+    end
+    if typeof(syn) == "table" and typeof(syn.request) == "function" then
+        return syn.request
+    end
+    if typeof(fluxus) == "table" and typeof(fluxus.request) == "function" then
+        return fluxus.request
+    end
+    if typeof(krnl) == "table" and typeof(krnl.request) == "function" then
+        return krnl.request
+    end
+    return nil
+end
+
+local function postJson(url, payloadTable)
+    local body = HttpService:JSONEncode(payloadTable)
+    local headers = {
+        ["Content-Type"] = "application/json",
+    }
+
+    if SUPABASE_KEY ~= "" then
+        headers["apikey"] = SUPABASE_KEY
+        headers["Authorization"] = "Bearer " .. SUPABASE_KEY
+    end
+
+    local execRequest = getRequestFunc()
+    if execRequest then
+        local ok, res = pcall(execRequest, {
+            Url = url,
+            Method = "POST",
+            Headers = headers,
+            Body = body,
+        })
+        if not ok or type(res) ~= "table" then
+            return false, nil, "request_failed"
+        end
+        local status = tonumber(res.StatusCode or res.Status or 0) or 0
+        return (status >= 200 and status < 300), tostring(res.Body or ""), tostring(status)
+    end
+
+    local ok, res = pcall(function()
+        return HttpService:RequestAsync({
+            Url = url,
+            Method = "POST",
+            Headers = headers,
+            Body = body,
+        })
+    end)
+    if not ok or type(res) ~= "table" then
+        return false, nil, "httpservice_failed"
+    end
+    return res.Success == true, tostring(res.Body or ""), tostring(res.StatusCode or "")
+end
+
+local function isAuthorized()
+    if not LocalPlayer then
+        return false, "player_not_loaded"
+    end
+
+    local okHttp, rawBody, statusOrErr = postJson(AUTH_URL, {
+        username = LocalPlayer.Name,
+        user_id = LocalPlayer.UserId,
+    })
+
+    if not okHttp or not rawBody or rawBody == "" then
+        warn("[Auth] HTTP error:", statusOrErr)
+        return false, "http_error_" .. tostring(statusOrErr)
+    end
+
+    local okDecode, data = pcall(function()
+        return HttpService:JSONDecode(rawBody)
+    end)
+
+    if not okDecode or type(data) ~= "table" then
+        warn("[Auth] Invalid JSON response")
+        return false, "invalid_response"
+    end
+
+    if data.allowed ~= true then
+        local reason = tostring(data.reason or "unauthorized")
+        warn("[Auth] Denied:", reason)
+        return false, reason
+    end
+
+    return true, nil
+end
+
+local allowed, reason = isAuthorized()
+if not allowed then
+    if LocalPlayer then
+        LocalPlayer:Kick("Access denied: " .. tostring(reason or "unauthorized"))
+    end
+    return
+end
 
 local isKicking = false
 
