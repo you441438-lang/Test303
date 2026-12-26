@@ -251,7 +251,7 @@ local function getPlayerLevel()
 		end
 	end
 	for _, attrName in ipairs({ "Level", "level", "Lvl", "lvl" }) do
-		local val = localPlayer:GetAttribute(attrName)
+		local val = LocalPlayer:GetAttribute(attrName)
 		if type(val) == "number" then
 			return val
 		end
