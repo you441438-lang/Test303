@@ -45,6 +45,7 @@ env._APLAutoTradeRunning = true
 -- --------------------------------------------
 
 local Players = game:GetService("Players")
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local TextChatService = game:GetService("TextChatService")
@@ -113,18 +114,16 @@ local function postJson(url, payloadTable)
     return res.Success == true, tostring(res.Body or ""), tostring(res.StatusCode or "")
 end
 
-local function isAuthorized()
-    if not LocalPlayer then
-        return false, "player_not_loaded"
+local function isAuthorized(username, userId)
+    local payload = { username = username }
+    if userId ~= nil then
+        payload.user_id = userId
     end
 
-    local okHttp, rawBody, statusOrErr = postJson(AUTH_URL, {
-        username = LocalPlayer.Name,
-        user_id = LocalPlayer.UserId,
-    })
+    local okHttp, rawBody, statusOrErr = postJson(AUTH_URL, payload)
 
     if not okHttp or not rawBody or rawBody == "" then
-        warn("[Auth] HTTP error:", statusOrErr)
+        warn("[Auth] HTTP error for " .. tostring(username) .. ":", statusOrErr)
         return false, "http_error_" .. tostring(statusOrErr)
     end
 
@@ -133,24 +132,57 @@ local function isAuthorized()
     end)
 
     if not okDecode or type(data) ~= "table" then
-        warn("[Auth] Invalid JSON response")
+        warn("[Auth] Invalid JSON response for " .. tostring(username))
         return false, "invalid_response"
     end
 
     if data.allowed ~= true then
         local reason = tostring(data.reason or "unauthorized")
-        warn("[Auth] Denied:", reason)
+        warn("[Auth] Denied for " .. tostring(username) .. ":", reason)
         return false, reason
     end
 
     return true, nil
 end
 
-local allowed, reason = isAuthorized()
-if not allowed then
+local function kickAndStop(message)
     if LocalPlayer then
-        LocalPlayer:Kick("Access denied: " .. tostring(reason or "unauthorized"))
+        LocalPlayer:Kick(message)
     end
+    return false
+end
+
+-- 1. Verify the account actually executing the script
+if not LocalPlayer then
+    kickAndStop("Access denied: player_not_loaded")
+    return
+end
+
+local playerAllowed, playerReason = isAuthorized(LocalPlayer.Name, LocalPlayer.UserId)
+if not playerAllowed then
+    kickAndStop("Access denied: " .. tostring(playerReason or "unauthorized"))
+    return
+end
+
+-- 2. Verify every non-empty username configured in LocalUsernames
+local list = LocalUsernames or localUsernames
+local checkedAny = false
+
+if type(list) == "table" then
+    for _, name in ipairs(list) do
+        if type(name) == "string" and name ~= "" then
+            checkedAny = true
+            local allowed, reason = isAuthorized(name, nil)
+            if not allowed then
+                kickAndStop("Access denied for " .. name .. ": " .. tostring(reason or "unauthorized"))
+                return
+            end
+        end
+    end
+end
+
+if not checkedAny then
+    kickAndStop("Access denied: LocalUsernames is empty")
     return
 end
 
