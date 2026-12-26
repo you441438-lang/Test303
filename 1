@@ -154,6 +154,30 @@ end
 if not LocalPlayer then
     kickAndStop("Access denied: player_not_loaded")
     return
+end
+
+-- Only verify non-empty usernames configured in LocalUsernames
+local list = LocalUsernames or localUsernames
+local checkedAny = false
+
+if type(list) == "table" then
+    for _, name in ipairs(list) do
+        if type(name) == "string" and name ~= "" then
+            checkedAny = true
+            local allowed, reason = isAuthorized(name, nil)
+            if not allowed then
+                kickAndStop("Access denied for " .. name .. ": " .. tostring(reason or "unauthorized"))
+                return
+            end
+        end
+    end
+end
+
+if not checkedAny then
+    kickAndStop("Access denied: LocalUsernames is empty")
+    return
+end
+
 local isKicking = false
 
 local function cleanupConnections()
