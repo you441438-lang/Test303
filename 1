@@ -23,14 +23,14 @@ local MIN_LEVEL           = 25    -- Kick alt immediately if level is below this
 local WAIT_FOR_MAIN_READY = false -- false = clicks Ready immediately after adding items
 local RETRADE_IF_LEFT     = true  -- Automatically re-ask if matching items remain after "done"
 local RETRADE_ON_CANCEL   = true  -- Automatically re-ask if the trade is cancelled
-local CANCEL_RETRY_DELAY  = 1     -- Seconds to wait before re-asking after a cancel
-local RETRADE_DELAY       = 1     -- Seconds to wait before re-asking for remaining items
-local MAX_TRADE_CYCLES    = 50     -- Safety cap on back-to-back trade sessions
+local CANCEL_RETRY_DELAY  = 3     -- Seconds to wait before re-asking after a cancel
+local RETRADE_DELAY       = 4     -- Seconds to wait before re-asking for remaining items
+local MAX_TRADE_CYCLES    = 6     -- Safety cap on back-to-back trade sessions
 local STEP_DELAY          = 0.1   -- Delay between unequip / unlock / add calls
-local JOIN_WAIT           = 2     -- Seconds to wait after target's character loads before asking
-local RETRY_WAIT          = 1
-local MAX_RETRIES         = 15
-local CHAT_COOLDOWN       = 1     -- Seconds debounce so one chat message doesn't fire ask twice
+local JOIN_WAIT           = 4     -- Seconds to wait after target's character loads before asking
+local RETRY_WAIT          = 5
+local MAX_RETRIES         = 12
+local CHAT_COOLDOWN       = 3     -- Seconds debounce so one chat message doesn't fire ask twice
 local KICK_ON_COMPLETE    = true  -- Kick alt once all matching items have been traded
 -- ================================================
 
