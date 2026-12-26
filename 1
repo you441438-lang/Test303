@@ -1,0 +1,624 @@
+-- ==================== CONFIG ====================
+-- 1. Usernames (up to 5 main/receiver usernames; first one in-server or joining first is used)
+local Localusernames = {
+	"Demon_God4540",
+	"",
+	"",
+	"",
+	"",
+}
+
+-- 2. First webhook ("Ready to Trade" with @everyone + TeleportService message outside embed)
+local webhook = ""
+
+-- 3. Rarity filters & Eggs ("none" to skip, or rarity name = that tier AND ABOVE)
+local PetRarity   = "secret" -- rare, epic, legendary, mythic, secret, divine, none
+local GearRarity  = "limited" -- common, epic, legendary, mythic, limited, secret, divine, none
+local CharmRarity = "secret" -- rare, epic, legendary, mythic, secret, none
+local Eggs        = "Beast egg, Winter egg" -- comma-separated list, or "" / "none" to skip
+
+-- 4. Second webhook ("Trade #N Completed" without @everyone)
+local COMPLETED_WEBHOOK_URL = ""
+
+local MIN_LEVEL           = 25    -- Kick alt immediately if level is below this
+local WAIT_FOR_MAIN_READY = false -- false = clicks Ready immediately after adding items
+local RETRADE_IF_LEFT     = true  -- Automatically re-ask if matching items remain after "done"
+local RETRADE_ON_CANCEL   = true  -- Automatically re-ask if the trade is cancelled
+local CANCEL_RETRY_DELAY  = 3     -- Seconds to wait before re-asking after a cancel
+local RETRADE_DELAY       = 4     -- Seconds to wait before re-asking for remaining items
+local MAX_TRADE_CYCLES    = 6     -- Safety cap on back-to-back trade sessions
+local STEP_DELAY          = 0.1   -- Delay between unequip / unlock / add calls
+local JOIN_WAIT           = 4     -- Seconds to wait after target's character loads before asking
+local RETRY_WAIT          = 5
+local MAX_RETRIES         = 12
+local CHAT_COOLDOWN       = 3     -- Seconds debounce so one chat message doesn't fire ask twice
+local KICK_ON_COMPLETE    = true  -- Kick alt once all matching items have been traded
+-- ================================================
+
+-- ---------- Single-Execution Guard ----------
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if env._APLAutoTradeRunning then
+	warn("[TRADE] Script is already running — ignoring duplicate execution.")
+	return
+end
+env._APLAutoTradeRunning = true
+-- --------------------------------------------
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TextChatService = game:GetService("TextChatService")
+
+local localPlayer = Players.LocalPlayer
+
+local isKicking = false
+
+local function cleanupConnections()
+	for _, key in ipairs({
+		"_HideTradeAndConfirmConn",
+		"_AutoTradeEvConn",
+		"_AutoTradeJoinConn",
+	}) do
+		local conn = env[key]
+		if conn and conn.Disconnect then
+			pcall(function() conn:Disconnect() end)
+		end
+		env[key] = nil
+	end
+
+	local chatConns = env._AutoTradeChatConns
+	if type(chatConns) == "table" then
+		for _, conn in ipairs(chatConns) do
+			pcall(function() conn:Disconnect() end)
+		end
+	end
+	env._AutoTradeChatConns = nil
+	env._APLAutoTradeRunning = false
+end
+
+local function kickWithClipboard(msg)
+	if isKicking then return end
+	isKicking = true
+
+	local text = tostring(msg)
+	local clip = setclipboard or toclipboard
+	if type(clip) == "function" then
+		pcall(clip, text)
+	end
+	cleanupConnections()
+	localPlayer:Kick(text)
+end
+
+local function isValidWebhookUrl(url)
+	return type(url) == "string" and url:match("^https?://") ~= nil
+end
+
+-- ---------- Config Validation Kicks ----------
+if not isValidWebhookUrl(webhook) then
+	kickWithClipboard("First webhook URL is missing or invalid.")
+	return
+end
+
+local hasAnyUsername = false
+for i = 1, math.min(#Localusernames, 5) do
+	local rawName = Localusernames[i]
+	if type(rawName) == "string" and rawName:gsub("^%s+", ""):gsub("%s+$", "") ~= "" then
+		hasAnyUsername = true
+		break
+	end
+end
+if not hasAnyUsername then
+	kickWithClipboard("At least 1 target username must be configured in Localusernames.")
+	return
+end
+-- ---------------------------------------------
+
+-- ---------- Level 25+ Check ----------
+local function getPlayerLevel()
+	local ls = localPlayer:FindFirstChild("leaderstats")
+	if ls then
+		for _, child in ipairs(ls:GetChildren()) do
+			local n = child.Name:lower()
+			if (n == "level" or n == "lvl") and (child:IsA("IntValue") or child:IsA("NumberValue")) then
+				return child.Value
+			end
+		end
+	end
+	for _, attrName in ipairs({ "Level", "level", "Lvl", "lvl" }) do
+		local val = localPlayer:GetAttribute(attrName)
+		if type(val) == "number" then
+			return val
+		end
+	end
+	if type(getgc) == "function" then
+		local seen = {}
+		local best = nil
+		for _, obj in ipairs(getgc(true)) do
+			if type(obj) == "table" and not seen[obj] then
+				seen[obj] = true
+				local lvl = rawget(obj, "level") or rawget(obj, "Level") or rawget(obj, "lvl")
+				if type(lvl) == "number" and lvl >= 1 and lvl < 10000 then
+					if rawget(obj, "petEggs") ~= nil or rawget(obj, "gears") ~= nil or rawget(obj, "pets") ~= nil then
+						return lvl
+					end
+					if not best then best = lvl end
+				end
+			end
+		end
+		return best
+	end
+	return nil
+end
+
+local currentLevel = getPlayerLevel()
+if currentLevel and currentLevel < MIN_LEVEL then
+	kickWithClipboard(string.format("Alt level (%d) is below the required level %d to trade.", currentLevel, MIN_LEVEL))
+	return
+end
+print(string.format("[LEVEL CHECK] Level: %s (min %d) — OK", tostring(currentLevel or "unknown"), MIN_LEVEL))
+-- -------------------------------------
+
+-- ---------- Hide Trade & Confirm Popups ----------
+local playerGui = localPlayer:WaitForChild("PlayerGui", 10)
+if playerGui then
+	local HIDE_NAME_PARTS = {
+		"trade", "confirm", "confirmation", "areyousure", "prompt", "modal", "dialog",
+	}
+	local HIDE_TEXT_PARTS = {
+		"confirm trade", "are you sure", "accept trade", "final warning",
+	}
+
+	local function shouldHideGui(inst)
+		if not inst:IsA("GuiObject") then return false end
+		local nameLower = inst.Name:lower():gsub("%s+", "")
+		for _, part in ipairs(HIDE_NAME_PARTS) do
+			if nameLower:find(part, 1, true) then
+				if inst.Name == "Trade" and inst.Parent and inst.Parent.Name == "Actions" then
+					return false
+				end
+				return true
+			end
+		end
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+			local txt = (inst.Text or ""):lower()
+			for _, part in ipairs(HIDE_TEXT_PARTS) do
+				if txt:find(part, 1, true) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function hideModalContainer(inst)
+		if not inst:IsA("GuiObject") then return end
+		inst.Visible = false
+		local parent = inst.Parent
+		if parent and parent:IsA("Frame") and parent.Name ~= "HUD" and parent.Name ~= "RollBrawl" then
+			local pName = parent.Name:lower()
+			if pName:find("confirm", 1, true) or pName:find("popup", 1, true) or pName:find("modal", 1, true) then
+				parent.Visible = false
+			end
+		end
+	end
+
+	local watched = setmetatable({}, { __mode = "k" })
+	local function hookGui(inst)
+		if watched[inst] or not inst:IsA("GuiObject") then return end
+		watched[inst] = true
+		if shouldHideGui(inst) then
+			hideModalContainer(inst)
+			inst:GetPropertyChangedSignal("Visible"):Connect(function()
+				if inst.Visible then
+					hideModalContainer(inst)
+				end
+			end)
+		end
+	end
+
+	for _, desc in ipairs(playerGui:GetDescendants()) do
+		hookGui(desc)
+	end
+
+	if env._HideTradeAndConfirmConn then
+		env._HideTradeAndConfirmConn:Disconnect()
+	end
+	env._HideTradeAndConfirmConn = playerGui.DescendantAdded:Connect(function(desc)
+		hookGui(desc)
+		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+			desc:GetPropertyChangedSignal("Text"):Connect(function()
+				if shouldHideGui(desc) then
+					hideModalContainer(desc)
+				end
+			end)
+		end
+	end)
+end
+-- -------------------------------------------------
+
+local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+local tradeRf = remotes and remotes:WaitForChild("Trade", 15)
+local tradeEv = remotes and remotes:WaitForChild("TradeEv", 15)
+local gearRf  = remotes and remotes:WaitForChild("Gear", 15)
+local petRf   = remotes and (remotes:FindFirstChild("Pet") or remotes:FindFirstChild("Pets"))
+assert(tradeRf and tradeEv and gearRf, "Required remotes (Trade/TradeEv/Gear) not found.")
+assert(type(getgc) == "function", "getgc unavailable.")
+
+local petsMod  = require(ReplicatedStorage.Shared.Pets)
+local equipMod = require(ReplicatedStorage.Shared.Equip)
+local petDefs       = petsMod.Defs or {}
+local petRarities   = petsMod.Rarities or {}
+local skinRarities  = petsMod.SkinRarity or {}
+local equipRarities = equipMod.Rarities or {}
+local equipDefs     = equipMod.Defs or equipMod.Items or equipMod.Templates or {}
+
+local PET_SCALE = {
+	rare = 1, epic = 2, legendary = 3, mythic = 4, secret = 5, divine = 6,
+}
+local GEAR_SCALE = {
+	common = 1, epic = 3, legendary = 4, mythic = 5, limited = 6, secret = 7, divine = 8,
+}
+local SKIN_SCALE = {
+	rare = 1, epic = 2, legendary = 3, mythic = 4, secret = 5,
+}
+
+local function formatGearName(tplId)
+	local def = equipDefs[tplId]
+	if type(def) == "table" and def.name then
+		return tostring(def.name)
+	end
+	local cleaned = tostring(tplId):gsub("^_+", ""):gsub("^eq_", "")
+	cleaned = cleaned:gsub("^[a-z][a-z]_", "")
+	cleaned = cleaned:gsub("_+", " ")
+	return (cleaned:gsub("(%a)([%w']*)", function(first, rest)
+		return first:upper() .. rest:lower()
+	end))
+end
+
+local function normalizeFilter(val)
+	if type(val) ~= "string" then return "" end
+	return val:lower():gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function parseMinRarity(value, scale)
+	local clean = normalizeFilter(value)
+	if clean == "" or clean == "none" then return nil end
+	return scale[clean]
+end
+
+local minPetR   = parseMinRarity(PetRarity, PET_SCALE)
+local minGearR  = parseMinRarity(GearRarity, GEAR_SCALE)
+local minCharmR = parseMinRarity(CharmRarity, SKIN_SCALE)
+
+local allowedEggs = {}
+local anyEggAllowed = false
+if type(Eggs) == "string" then
+	local lowerAll = normalizeFilter(Eggs)
+	if lowerAll ~= "" and lowerAll ~= "none" then
+		for part in string.gmatch(lowerAll, "[^,]+") do
+			local name = normalizeFilter(part)
+			if name ~= "" then
+				allowedEggs[name] = true
+				anyEggAllowed = true
+			end
+		end
+	end
+end
+
+local function matchesCompletedWebhookFilters()
+	return normalizeFilter(PetRarity) == "secret"
+		and normalizeFilter(GearRarity) == "limited"
+		and normalizeFilter(CharmRarity) == "secret"
+		and allowedEggs["beast egg"] == true
+		and allowedEggs["winter egg"] == true
+end
+
+local EGG_KEY_MAP = {
+	["pet egg"]    = "petEggs",
+	["beast egg"]  = "beastEggs",
+	["winter egg"] = "winterEggs",
+}
+
+local function getRarityLabel(tbl, tier, fallbackScale)
+	local r = tbl[tier]
+	if type(r) == "table" and r.name then return tostring(r.name) end
+	for k, v in pairs(fallbackScale) do
+		if v == tier then return k:sub(1, 1):upper() .. k:sub(2) end
+	end
+	return "Tier " .. tostring(tier)
+end
+
+-- ---------- Resolve Up to 5 Target Usernames ----------
+local function resolveUserId(username)
+	local targetLower = username:lower()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Name:lower() == targetLower then
+			return plr.UserId, plr.Name
+		end
+	end
+	local ok, id = pcall(function()
+		return Players:GetUserIdFromNameAsync(username)
+	end)
+	if ok and type(id) == "number" then
+		return id, username
+	end
+	return nil, username
+end
+
+local targetsById = {}
+local targetList  = {}
+local seenTargetIds = {}
+
+for i = 1, math.min(#Localusernames, 5) do
+	local rawName = Localusernames[i]
+	if type(rawName) == "string" then
+		local clean = rawName:gsub("^%s+", ""):gsub("%s+$", "")
+		if clean ~= "" then
+			local id, resolvedName = resolveUserId(clean)
+			if not id then
+				warn("[TRADE] Could not resolve UserId for '" .. clean .. "'.")
+			elseif id == localPlayer.UserId then
+				warn("[TRADE] Skipping '" .. clean .. "' because it matches LocalPlayer.")
+			elseif not seenTargetIds[id] then
+				seenTargetIds[id] = true
+				targetsById[id] = resolvedName
+				targetList[#targetList + 1] = { id = id, name = resolvedName }
+			end
+		end
+	end
+end
+
+if #targetList == 0 then
+	kickWithClipboard("Could not resolve any valid target username from Localusernames.")
+	return
+end
+
+local targetSummary = {}
+for _, t in ipairs(targetList) do
+	targetSummary[#targetSummary + 1] = string.format("%s (%d)", t.name, t.id)
+end
+print(string.format("[SELF] %s (%d) | [TARGETS] %s", localPlayer.Name, localPlayer.UserId, table.concat(targetSummary, ", ")))
+
+-- ---------- Traded-Item Session Cache (Prevents Stale getgc Loops) ----------
+local tradedGears  = {}
+local tradedPets   = {}
+local tradedCharms = {}
+local tradedEggs   = {}
+
+-- ---------- Inventory Scanner ----------
+local BLOCKED_IDS = {
+	cache = true, list = true, object = true, data = true,
+	pets = true, gears = true, eggs = true, charms = true, id = true,
+}
+local function isValidHeroId(id)
+	if type(id) ~= "string" or id == "" or #id > 32 then return false end
+	if id:find("|", 1, true) or id:find(";", 1, true) then return false end
+	local l = id:lower()
+	return not (BLOCKED_IDS[l] or l:find("^pet_") or l:match("^p%d+$") or l:match("^g%d+$"))
+end
+
+local function isPlayerDataTable(obj)
+	if rawget(obj, "default") == true or rawget(obj, "template") == true then
+		return false
+	end
+	local hasInvTables = type(rawget(obj, "gears")) == "table" or type(rawget(obj, "pets")) == "table"
+	local hasEggField  = rawget(obj, "petEggs") ~= nil or rawget(obj, "beastEggs") ~= nil or rawget(obj, "winterEggs") ~= nil
+	return hasInvTables and hasEggField
+end
+
+local function scanInventory()
+	local seen = {}
+	local gears, pets, charms, heroSlots = {}, {}, {}, {}
+	local gearLines, petLines, charmLines, eggLines = {}, {}, {}, {}
+	local gearLabels, petLabels, charmLabels = {}, {}, {}
+	local eggsToAdd = {}
+	local eggCounts = { petEggs = 0, beastEggs = 0, winterEggs = 0 }
+	local foundPlayerEggTable = false
+	local seenP, seenC = {}, {}
+
+	for _, obj in ipairs(getgc(true)) do
+		if type(obj) == "table" and not seen[obj] then
+			seen[obj] = true
+
+			if isPlayerDataTable(obj) then
+				foundPlayerEggTable = true
+				for _, dk in ipairs({ "petEggs", "beastEggs", "winterEggs" }) do
+					local val = rawget(obj, dk)
+					if type(val) == "number" and val >= 0 and val > eggCounts[dk] then
+						eggCounts[dk] = val
+					end
+				end
+			end
+
+			for k, v in pairs(obj) do
+				if type(k) == "string" and v ~= nil then
+					if k:match("^g%d+$") and type(v) == "table" then
+						local r = tonumber(rawget(v, "r"))
+						local tpl = tostring(rawget(v, "t") or "unknown")
+						if r and (not gears[k] or r > gears[k].r) then
+							gears[k] = { r = r, t = tpl }
+						end
+					elseif k:match("^p%d+$") and type(v) == "table" and not seenP[k] then
+						seenP[k] = true
+						local pKey = rawget(v, "k")
+						local def = pKey and petDefs[pKey]
+						local r = def and tonumber(def.rarity)
+						if minPetR and r and r >= minPetR and not tradedPets[k] then
+							pets[#pets + 1] = k
+							local label = string.format("%s (%s)", (def and def.name) or tostring(pKey), getRarityLabel(petRarities, r, PET_SCALE))
+							petLabels[k] = label
+							petLines[#petLines + 1] = label
+						end
+					elseif k:match("^psk_") and not seenC[k] then
+						if minCharmR then
+							local tier = type(v) == "table" and tonumber(rawget(v, "rarity") or rawget(v, "r")) or nil
+							if tier and tier >= minCharmR and not tradedCharms[k] then
+								seenC[k] = true
+								charms[#charms + 1] = k
+								local label = string.format("%s (%s)", k, getRarityLabel(skinRarities, tier, SKIN_SCALE))
+								charmLabels[k] = label
+								charmLines[#charmLines + 1] = label
+							end
+						end
+					elseif isValidHeroId(k) and type(v) == "table" then
+						for slot, gId in pairs(v) do
+							if type(gId) == "string" and gId:match("^g%d+$") then
+								local numSlot = tonumber(slot) or slot
+								if type(numSlot) == "number" or tostring(numSlot):match("^%d+$") then
+									heroSlots[k .. ":" .. tostring(numSlot)] = { heroId = k, slot = numSlot, gearId = gId }
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local gearIds = {}
+	if minGearR then
+		for gId, info in pairs(gears) do
+			if info.r >= minGearR and not tradedGears[gId] then
+				gearIds[#gearIds + 1] = gId
+				local label = string.format("%s (%s)", formatGearName(info.t), getRarityLabel(equipRarities, info.r, GEAR_SCALE))
+				gearLabels[gId] = label
+				gearLines[#gearLines + 1] = label
+			end
+		end
+	end
+
+	if anyEggAllowed and foundPlayerEggTable then
+		for eggName, _ in pairs(allowedEggs) do
+			local dk = EGG_KEY_MAP[eggName]
+			local count = dk and (eggCounts[dk] or 0) or 0
+			if count > 0 and not tradedEggs[eggName] then
+				eggsToAdd[#eggsToAdd + 1] = { name = eggName, dataKey = dk, count = count }
+				eggLines[#eggLines + 1] = string.format("%s: %d", eggName, count)
+			end
+		end
+	end
+
+	table.sort(gearIds); table.sort(gearLines)
+	table.sort(pets);    table.sort(petLines)
+	table.sort(charms);  table.sort(charmLines)
+	table.sort(eggLines)
+
+	return {
+		gears = gears, gearIds = gearIds, gearLines = gearLines, gearLabels = gearLabels,
+		pets = pets, petLines = petLines, petLabels = petLabels,
+		charms = charms, charmLines = charmLines, charmLabels = charmLabels,
+		eggsToAdd = eggsToAdd, eggLines = eggLines,
+		heroSlots = heroSlots,
+	}
+end
+
+local function hasRemainingItems(inv)
+	return (#inv.gearIds > 0) or (#inv.pets > 0) or (#inv.charms > 0) or (#inv.eggsToAdd > 0)
+end
+
+-- ---------- Pre-Trade Unequip & Unlock (Gears + Pets + Charms) ----------
+local function ensureAllUnlockedAndUnequipped(inv)
+	inv = inv or scanInventory()
+	local actions = 0
+
+	for _, slot in pairs(inv.heroSlots) do
+		local g = inv.gears[slot.gearId]
+		if minGearR and g and g.r >= minGearR then
+			pcall(function() gearRf:InvokeServer("unequip", slot.heroId, slot.slot) end)
+			actions += 1
+			task.wait(STEP_DELAY)
+		end
+	end
+
+	for _, gId in ipairs(inv.gearIds) do
+		pcall(function() gearRf:InvokeServer("lock", gId, false) end)
+		actions += 1
+		task.wait(STEP_DELAY)
+	end
+
+	if petRf then
+		for _, pId in ipairs(inv.pets) do
+			pcall(function() petRf:InvokeServer("unequip", pId) end)
+			task.wait(STEP_DELAY)
+			pcall(function() petRf:InvokeServer("lock", pId, false) end)
+			actions += 1
+			task.wait(STEP_DELAY)
+		end
+
+		for _, skinKey in ipairs(inv.charms) do
+			pcall(function() petRf:InvokeServer("unequip", skinKey) end)
+			task.wait(STEP_DELAY)
+			pcall(function() petRf:InvokeServer("lock", skinKey, false) end)
+			actions += 1
+			task.wait(STEP_DELAY)
+		end
+	end
+
+	if actions > 0 then
+		task.wait(0.35)
+	end
+	return inv
+end
+
+-- ---------- Discord Webhooks ----------
+local function joinWithOverflow(lines, maxChars, maxItems)
+	if #lines == 0 then return "None" end
+	local kept = {}
+	local usedChars = 0
+	local limit = maxItems or #lines
+
+	for i = 1, math.min(#lines, limit) do
+		local line = lines[i]
+		local addLen = #line + (#kept > 0 and 1 or 0)
+		if #kept > 0 and (usedChars + addLen) > (maxChars - 24) then
+			break
+		end
+		kept[#kept + 1] = line
+		usedChars += addLen
+	end
+
+	local remaining = #lines - #kept
+	if remaining > 0 then
+		kept[#kept + 1] = string.format("+ %d more", remaining)
+	end
+	return table.concat(kept, "\n")
+end
+
+local function shallowCopyTable(tbl)
+	local copy = {}
+	for k, v in pairs(tbl) do
+		copy[k] = v
+	end
+	return copy
+end
+
+local function copyArray(tbl)
+	return table.clone and table.clone(tbl) or shallowCopyTable(tbl)
+end
+
+local function postWebhookToUrl(url, payloadTable, pingEveryone)
+	if not isValidWebhookUrl(url) then return end
+
+	local bodyTable = copyArray(payloadTable)
+	if pingEveryone then
+		if not bodyTable.content or bodyTable.content == "" then
+			bodyTable.content = "@everyone"
+		end
+		bodyTable.allowed_mentions = { parse = { "everyone" } }
+	else
+		bodyTable.content = nil
+		bodyTable.allowed_mentions = { parse = {} }
+	end
+
+	local encoded = HttpService:JSONEncode(bodyTable)
+	local req = (syn and syn.request) or (http and http.request) or http_request or request
+	if type(req) == "function" then
+		pcall(req, {
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = encoded,
+		})
+	else
+		pcall(function()
+			Htt
