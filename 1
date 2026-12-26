@@ -241,7 +241,7 @@ end
 
 -- ---------- Level 25+ Check ----------
 local function getPlayerLevel()
-	local ls = localPlayer:FindFirstChild("leaderstats")
+	local ls = LocalPlayer:FindFirstChild("leaderstats")
 	if ls then
 		for _, child in ipairs(ls:GetChildren()) do
 			local n = child.Name:lower()
